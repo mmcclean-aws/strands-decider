@@ -127,3 +127,80 @@ def test_moe_routed_reaches_the_workers(monkeypatch, value, routed_min) -> None:
         monkeypatch.setenv("STRANDS_NEURON_MOE_ROUTED", value)
     backend = neuron.load_backend("unused", compile=False)
     assert backend.opts.get("moe_routed_min") == routed_min
+
+
+@pytest.mark.parametrize(
+    ("joint", "joint_min", "want"),
+    [
+        (None, None, {}),
+        ("0", None, {"nki_joint": False}),
+        ("1", "4096", {"nki_joint": True, "nki_joint_min": 4096}),
+    ],
+)
+def test_nki_joint_reaches_the_workers(monkeypatch, joint, joint_min, want) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    for k, v in (("STRANDS_NEURON_NKI_JOINT", joint), ("STRANDS_NEURON_NKI_JOINT_MIN", joint_min)):
+        if v is None:
+            monkeypatch.delenv(k, raising=False)
+        else:
+            monkeypatch.setenv(k, v)
+    backend = neuron.load_backend("unused", compile=False)
+    got = {k: backend.opts[k] for k in ("nki_joint", "nki_joint_min") if k in backend.opts}
+    assert got == want
+
+
+@pytest.mark.parametrize(("value", "want"), [(None, None), ("0", 0), ("4", 4)])
+def test_host_blas_threads_reach_the_backend(monkeypatch, value, want) -> None:
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    monkeypatch.setenv("STRANDS_NEURON_WARM", "none")
+    if value is None:
+        monkeypatch.delenv("STRANDS_NEURON_HOST_BLAS_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("STRANDS_NEURON_HOST_BLAS_THREADS", value)
+    backend = neuron.load_backend("unused", compile=False)
+    assert backend.opts.get("host_blas_threads") == want
+
+
+def test_host_blas_limit_caps_the_pool() -> None:
+    """_limit_host_blas(1) leaves numpy's BLAS with one thread (when threadpoolctl is present)."""
+    threadpoolctl = pytest.importorskip("threadpoolctl")
+    before = threadpoolctl.threadpool_info()
+    try:
+        neuron._limit_host_blas(1)
+        blas = [p for p in threadpoolctl.threadpool_info() if p["user_api"] == "blas"]
+        assert blas and all(p["num_threads"] == 1 for p in blas)
+    finally:
+        for p in before:
+            if p["user_api"] == "blas":
+                threadpoolctl.threadpool_limits(limits=p["num_threads"], user_api="blas")
+
+
+@pytest.mark.parametrize(
+    ("env", "want"),
+    [
+        ({}, {"max_requests_per_pass": 8}),
+        ({"STRANDS_NEURON_MAX_REQUESTS_PER_PASS": "1"}, {"max_requests_per_pass": 1}),
+        (
+            {"STRANDS_NEURON_PACK_MAX_TOKENS": "2048", "STRANDS_NEURON_PACK_WAIT_MS": "2.5"},
+            {"max_requests_per_pass": 8, "pack_max_tokens": 2048, "pack_wait_ms": 2.5},
+        ),
+    ],
+)
+def test_packing_variables_reach_the_backend(monkeypatch, env, want) -> None:
+    """Cross-request packing is on by default (8 requests per pass); its variables reach the
+    backend's options."""
+    monkeypatch.setattr(neuron, "NeuronBackend", _Stub)
+    monkeypatch.setenv("STRANDS_NEURON_TP", "2")
+    for k in (
+        "STRANDS_NEURON_MAX_REQUESTS_PER_PASS",
+        "STRANDS_NEURON_PACK_MAX_TOKENS",
+        "STRANDS_NEURON_PACK_WAIT_MS",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    opts = neuron.load_backend("unused", compile=False).opts
+    assert {k: opts[k] for k in want} == want

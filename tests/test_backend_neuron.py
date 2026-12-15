@@ -36,7 +36,6 @@ from strands_decider.core import (
     render,
 )
 from strands_decider.decision import load_decision_engine
-from strands_decider.refusals import RequestRefused
 
 pytestmark = needs_neuron
 
@@ -242,6 +241,54 @@ def test_each_question_is_answered_as_if_alone(ckpt, neuron):
         assert _rel(alone, packed) < SAME, (i, _rel(alone, packed))
 
 
+def test_packed_requests_are_answered_as_if_alone(ckpt, cpu, neuron):
+    """Cross-request packing (max_requests_per_pass 4): three requests' questions in one pass,
+    through forward_many and through concurrent forward calls. Requests that fit one 128-token
+    bucket together run the same graph alone and packed (only masked keys differ): held to
+    SAME. Requests whose pass moves to a larger bucket (another graph): held to twice the CPU's
+    own bf16 error, as other graph changes are."""
+    import threading
+
+    backend = neuron(max_requests_per_pass=4)
+    small = [
+        (s, [q1, q2])
+        for s, q1, q2 in (
+            _random_ids(ckpt, 20, 5, 9, seed=3),
+            _random_ids(ckpt, 7, 13, 1, seed=4),
+            _random_ids(ckpt, 30, 30, 2, seed=5),
+        )
+    ]
+    assert sum(len(s) + sum(map(len, q)) for s, q in small) <= 128
+    alone = [backend.forward_many([r])[0] for r in small]
+    packed = backend.forward_many(small)
+    assert backend.pack_stats["max_requests"] == 3
+    for a, p in zip(alone, packed, strict=True):
+        assert _rel(a, p) < SAME, _rel(a, p)
+    got: dict = {}
+    th = [
+        threading.Thread(target=lambda i=i: got.__setitem__(i, backend.forward(*small[i])))
+        for i in range(3)
+    ]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    for i, a in enumerate(alone):
+        assert _rel(a, got[i]) < SAME, (i, _rel(a, got[i]))
+    big = [
+        (s, [q1, q2])
+        for s, q1, q2 in (
+            _random_ids(ckpt, 40, 5, 9, seed=6),
+            _random_ids(ckpt, 60, 30, 2, seed=7),
+        )
+    ]
+    packed = backend.forward_many(big)
+    for (s, qs), p in zip(big, packed, strict=True):
+        a = backend.forward_many([(s, qs)])[0]
+        bound = _bf16_bound(cpu, s, qs)
+        assert _rel(a, p) < bound, (_rel(a, p), bound)
+
+
 # c ------------------------------------------------------------------------------------------
 
 
@@ -334,17 +381,29 @@ def engines(ckpt, devices):
     return get, cpu32, cpu16
 
 
-def test_images_are_refused_with_the_backends_reason(ckpt, neuron, engines):
-    backend = neuron()
+def test_images_are_refused_without_the_vision_tower(ckpt, neuron, engines):
+    """STRANDS_NEURON_VISION=0 (opts vision False): no tower, images refused with NO_VISION."""
+    backend = neuron(vision=False)
     assert not backend.takes_images
     assert backend.image_problem == NO_VISION
     rendered = render(Request.model_validate(request(IMAGES)), load_tokenizer(ckpt))
     assert rendered.images
     with pytest.raises(ValueError, match=NO_VISION):
         backend.forward(list(rendered.state_ids), [[5]], rendered.images)
-    engine = engines[0]()
-    with pytest.raises(RequestRefused, match=NO_VISION):
-        engine.evaluate(Request.model_validate(request(IMAGES)))
+
+
+def test_images_agree_with_the_cpu(ckpt, cpu, neuron):
+    """An image request on a NeuronCore (the vision tower, then its soft tokens spliced into the
+    state) within twice the CPU's own bf16 error of the CPU's float32."""
+    backend = neuron()
+    assert backend.takes_images and backend.image_problem is None
+    rendered = render(Request.model_validate(request(IMAGES)), load_tokenizer(ckpt))
+    state = list(rendered.state_ids)
+    questions = [list(q.question_ids) for q in rendered.questions.values()]
+    truth = cpu["float32"].forward(state, questions, rendered.images)
+    bound = max(0.05, 2 * _rel(truth, cpu["bfloat16"].forward(state, questions, rendered.images)))
+    got = backend.forward(state, questions, rendered.images)
+    assert _rel(truth, got) < bound
 
 
 def _answers(engine) -> dict:
