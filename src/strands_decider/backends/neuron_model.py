@@ -19,6 +19,7 @@ bf16. The attention scores are computed from float32 copies of q and k.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -123,6 +124,20 @@ def _identity(x: Any) -> Any:
     return x
 
 
+def host_threads(n: int) -> None:
+    """Sets this process's torch threads to `n`, after one call into MKL's vector math library
+    (VML) on a single thread. VML sets itself up on its first call; when that call runs on
+    several OpenMP threads, about 1 process in 100 at 4 threads (1 in 10 at 12; torch 2.14, MKL
+    2024.2) computes one thread's chunk at VML's reduced accuracy. A rank's first VML call is its
+    rope tables' cos: that chunk's values then round to a neighbouring bf16 at ~1.5 % of its
+    elements, and every pass of that backend gives different rows."""
+    import torch
+
+    torch.set_num_threads(1)
+    torch.ones(8).cos()
+    torch.set_num_threads(n)
+
+
 def _lnc() -> int:
     from .neuron_moe_nki import lnc
 
@@ -171,6 +186,9 @@ def decoder_layer(
     sin: Any,
     state_valid: Any,
     qid: Any,
+    attn_rows: Any,
+    attn_tiles: Any,
+    attn_state: Any,
     *moe_w: Any,
     shape: LayerShape,
     state_len: int,
@@ -182,13 +200,20 @@ def decoder_layer(
     top_k: int = 0,
     moe_routed_min: int = 0,
     mlp_kernel: bool = False,
+    nki_joint: bool = False,
 ) -> Any:
     """One Gemma4TextDecoderLayer over a packed prompt h [T, D] (T = state bucket + question
     bucket), on one rank's heads and MLP columns, the projection weights stored [in, out];
     `reduce` sums the row-parallel outputs.
     With `gather` (sequence parallelism), h is this rank's slice of the tokens [T / ranks, D],
     `gather` all-gathers the normed input before each projection, and `reduce` is a
-    reduce-scatter back to the slice: the norms and residual adds run on 1/ranks of the tokens."""
+    reduce-scatter back to the slice: the norms and residual adds run on 1/ranks of the tokens.
+    With `nki_joint`, the question rows' attention (every row's, in the joint pass) runs in
+    neuron_attn_nki under the tables attn_rows / attn_tiles / attn_state of batch_tables.
+    In the joint pass, state_valid is each token's request [T] (neuron.pack_many: several
+    requests in one pass; request r's state tokens have qid STATE - r), and a token sees its own
+    request's state only; one request is the case where every token's is STATE. In the split
+    pass it marks the state bucket's real tokens [Sb]."""
     import torch
 
     sb = state_len
@@ -203,6 +228,7 @@ def decoder_layer(
     q = _rope(_rms(q, q_norm, eps), cos, sin)
     k = _rope(_rms(k, k_norm, eps), cos, sin)
     v = _rms(v, None, eps)
+    q_rows, k_rows, v_rows = q, k, v  # [T, heads, hd]
 
     # [kv, group * T, hd]: the query heads of one kv head side by side, no repeated keys.
     q = q.permute(1, 0, 2).reshape(kvl, g, t, hd)
@@ -211,11 +237,21 @@ def decoder_layer(
 
     zero = torch.zeros((), dtype=torch.float32, device=h.device)
     neg = torch.full((), NEG, dtype=torch.float32, device=h.device)
-    if sb == 0:
+    if sb == 0 and nki_joint:
+        # The same attention in one NKI pass that skips the masked key tiles (neuron_attn_nki).
+        from .neuron_attn_nki import strands_attention
+
+        attn = strands_attention(q_rows, k_rows, v_rows, attn_rows, attn_tiles, attn_state)
+    elif sb == 0:
         # Joint packing: one bucket of T tokens, the state first (qid STATE), then each
         # question (qid i), then padding (-1). A token sees the state's tokens; a question's
-        # token also sees its own question's. The state's tokens see only the state.
-        allowed = (qid[None, :] == STATE) | ((qid[:, None] == qid[None, :]) & (qid[None, :] >= 0))
+        # token also sees its own question's. The state's tokens see only the state. Several
+        # requests: request r's state (qid STATE - r) and questions follow request r - 1's,
+        # and a token sees only its own request's state (state_valid: each token's request).
+        own = state_valid[:, None] == state_valid[None, :]
+        allowed = ((qid[None, :] <= STATE) & own) | (
+            (qid[:, None] == qid[None, :]) & (qid[None, :] >= 0)
+        )
         bias = torch.where(allowed, zero, neg)  # [T, T]
         chunk = q_chunk if q_chunk and q_chunk < t else t
         outs = []
@@ -225,6 +261,7 @@ def decoder_layer(
             bc = bias[None, c : c + n].expand(g, -1, -1).reshape(g * n, t)
             outs.append(_attend(qc, k, v, bc).reshape(kvl, g, n, hd))
         attn = torch.cat(outs, dim=2).reshape(ql, t, hd).permute(1, 0, 2).reshape(t, ql * hd)
+    if sb == 0:
         return _mlp_half(
             h,
             attn,
@@ -244,12 +281,6 @@ def decoder_layer(
             mlp_kernel,
         )
     state_bias = torch.where(state_valid, zero, neg)[None, :]  # [1, Sb]
-    # The question's queries see the state's real tokens and their own question's tokens.
-    same = (qid[:, None] == qid[None, :]) & (qid[None, :] >= 0)
-    q_bias = torch.cat(
-        [state_bias.expand(qid.shape[0], sb), torch.where(same, zero, neg)], dim=1
-    )  # [Pb, T]
-
     ks, vs = k[:, :sb], v[:, :sb]
     outs = []
     if nki_state:
@@ -278,13 +309,27 @@ def decoder_layer(
             qs = q[:, :, c : c + n].reshape(kvl, g * n, hd)
             outs.append(_attend(qs, ks, vs, state_bias).reshape(kvl, g, -1, hd))
     pq = t - sb
-    chunk = q_chunk if q_chunk and q_chunk < pq else pq
-    for c in range(0, pq, chunk):
-        n = min(chunk, pq - c)
-        qp = q[:, :, sb + c : sb + c + n].reshape(kvl, g * n, hd)
-        qb = q_bias[None, c : c + n].expand(g, -1, -1).reshape(g * n, t)
-        outs.append(_attend(qp, k, v, qb).reshape(kvl, g, n, hd))
-    attn = torch.cat(outs, dim=2).reshape(ql, t, hd).permute(1, 0, 2).reshape(t, ql * hd)
+    if nki_joint:
+        from .neuron_attn_nki import strands_attention
+
+        a_s = torch.cat(outs, dim=2).reshape(ql, sb, hd).permute(1, 0, 2).reshape(sb, ql * hd)
+        a_q = strands_attention(
+            q_rows, k_rows, v_rows, attn_rows, attn_tiles, attn_state, row_lo=sb, state_keys=sb
+        )
+        attn = torch.cat([a_s, a_q], dim=0)
+    else:
+        # The question's queries see the state's real tokens and their own question's tokens.
+        same = (qid[:, None] == qid[None, :]) & (qid[None, :] >= 0)
+        q_bias = torch.cat(
+            [state_bias.expand(qid.shape[0], sb), torch.where(same, zero, neg)], dim=1
+        )  # [Pb, T]
+        chunk = q_chunk if q_chunk and q_chunk < pq else pq
+        for c in range(0, pq, chunk):
+            n = min(chunk, pq - c)
+            qp = q[:, :, sb + c : sb + c + n].reshape(kvl, g * n, hd)
+            qb = q_bias[None, c : c + n].expand(g, -1, -1).reshape(g * n, t)
+            outs.append(_attend(qp, k, v, qb).reshape(kvl, g, n, hd))
+        attn = torch.cat(outs, dim=2).reshape(ql, t, hd).permute(1, 0, 2).reshape(t, ql * hd)
     return _mlp_half(
         h,
         attn,
@@ -478,6 +523,9 @@ def decoder_block(
     sin_f: Any,
     state_valid: Any,
     qid: Any,
+    attn_rows: Any,
+    attn_tiles: Any,
+    attn_state: Any,
     *weights: Any,
     shapes: tuple[LayerShape, ...],
     full: tuple[bool, ...],
@@ -490,7 +538,20 @@ def decoder_block(
     for i, shape in enumerate(shapes):
         c, s = (cos_f, sin_f) if full[i] else (cos_s, sin_s)
         w = weights[i * m : (i + 1) * m]
-        h = decoder_layer(h, *w[:n], c, s, state_valid, qid, *w[n:], shape=shape, **kw)
+        h = decoder_layer(
+            h,
+            *w[:n],
+            c,
+            s,
+            state_valid,
+            qid,
+            attn_rows,
+            attn_tiles,
+            attn_state,
+            *w[n:],
+            shape=shape,
+            **kw,
+        )
     return h
 
 
@@ -630,6 +691,30 @@ class Rank:
             from .neuron_moe_nki import _kernels
 
             _kernels()  # wrapped outside the trace (neuron_moe_nki._kernels)
+        # The questions' attention (all of the joint pass's) in neuron_attn_nki: attention_cte over
+        # the state's keys plus a kernel over each question's own key tiles, on passes of at least
+        # nki_joint_min tokens (STRANDS_NEURON_NKI_JOINT / _MIN; on by default for the checkpoints in
+        # neuron.MEASURED). One trn2 device, 26B-A4B, JevBench 30 questions: +7 % at LNC=1 TP8 (from
+        # 2,048 tokens), +10 % at LNC=2 TP4 (from 3,072); shorter passes are faster with torch's
+        # attention. The kernel splits a rank's query heads over the logical core's physical cores
+        # (or, with one head per rank at LNC=2 -- the 12B at TP16, E2B and E4B at TP8 -- its query
+        # tiles) and takes head dims of 128..512 in steps of 128.
+        self.nki_joint = (
+            bool(opts.get("nki_joint", False))
+            and self.on_neuron
+            and all(s.head_dim % 128 == 0 and s.head_dim <= 512 for s in self.shapes.values())
+        )
+        self.nki_tiles = _lnc() if any(s.q_local % _lnc() for s in self.shapes.values()) else 1
+        self.nki_joint_min = int(opts.get("nki_joint_min", 2048 if _lnc() == 1 else 3072))
+        # A checkpoint's own threshold for the tile split (neuron.NKI_JOINT_MIN_TILE_SPLIT), where
+        # it measured differently from the layouts whose heads divide.
+        if self.nki_tiles > 1 and "nki_joint_min_tile_split" in opts:
+            self.nki_joint_min = int(opts["nki_joint_min_tile_split"])
+        self.nki_passes = 0  # passes that took the NKI joint path (stats(), for the tests)
+        if self.nki_joint:
+            from .neuron_attn_nki import _kernel
+
+            _kernel()  # wrapped outside the trace
         # STRANDS_NEURON_MLP_KERNEL=1: the MLP in nkilib's kernel (gate and up stored [2, in, out]).
         self.mlp_kernel = bool(opts.get("mlp_kernel", False)) and self.on_neuron
         # ...on buckets of at least this many tokens (the kernel is slower on short ones: one 159-token
@@ -730,12 +815,15 @@ class Rank:
         n = int(opts.get("max_positions", 32768 + 4096))
         pos = torch.arange(n).view(1, -1)
         dummy = torch.zeros(1, dtype=bf16)
-        tabs = {}
+        tabs, host = {}, []
         for lt in ("sliding_attention", "full_attention"):
             c, s_ = rot(dummy, pos, lt)
+            host += [t[0].contiguous().view(torch.uint8).numpy().tobytes() for t in (c, s_)]
             tabs[lt] = (c[0].contiguous().to(dev), s_[0].contiguous().to(dev))
         self.cos_s, self.sin_s = tabs["sliding_attention"]
         self.cos_f, self.sin_f = tabs["full_attention"]
+        # The host tables' digest (stats(): the tests compare it across fresh backends).
+        self.rope_md5 = hashlib.md5(b"".join(host)).hexdigest()
 
         self.names = WEIGHT_NAMES + (MOE_NAMES if self.top_k else ())
         self._fns: dict[Any, Any] = {}
@@ -770,6 +858,7 @@ class Rank:
                 top_k=self.top_k,
                 moe_routed_min=self.moe_routed_min,
                 mlp_kernel=self.mlp_kernel and sb + _pb >= self.mlp_kernel_min,
+                nki_joint=self.nki_joint and sb + _pb >= self.nki_joint_min,
             )
         else:
             _, lt, sb, _pb = key
@@ -785,6 +874,7 @@ class Rank:
                 top_k=self.top_k,
                 moe_routed_min=self.moe_routed_min,
                 mlp_kernel=self.mlp_kernel and sb + _pb >= self.mlp_kernel_min,
+                nki_joint=self.nki_joint and sb + _pb >= self.nki_joint_min,
             )
         if self.compiled and self.on_neuron:
             f = torch.compile(f, backend="neuron", fullgraph=True, dynamic=False)
@@ -803,6 +893,14 @@ class Rank:
         state_valid = torch.from_numpy(batch["state_valid"]).to(dev)
         qid = torch.from_numpy(batch["qid"]).to(dev)
         rows = torch.from_numpy(batch["rows"]).to(dev)
+        if self.nki_joint and sb + pb >= self.nki_joint_min:
+            from .neuron_attn_nki import batch_tables
+
+            tabs = batch_tables(batch["qid"], sb, batch["state_valid"], self.nki_tiles)
+            a_rows, a_tiles, a_state = (torch.from_numpy(x).to(dev) for x in tabs)
+            self.nki_passes += 1
+        else:  # unused by the graphs: placeholders of fixed shape
+            a_rows = a_tiles = a_state = state_valid
         timings: dict[str, float] = {}
         h, cs, ss, cf, sf = self._timed(
             ("embed", sb + pb),
@@ -823,7 +921,19 @@ class Rank:
                 types = tuple(self.layer_types[a : a + self.per_graph])
                 ws = [self.layers[i][k] for i in range(a, a + len(types)) for k in self.names]
                 h = self._timed(
-                    ("block", types, sb, pb), timings, h, cs, ss, cf, sf, state_valid, qid, *ws
+                    ("block", types, sb, pb),
+                    timings,
+                    h,
+                    cs,
+                    ss,
+                    cf,
+                    sf,
+                    state_valid,
+                    qid,
+                    a_rows,
+                    a_tiles,
+                    a_state,
+                    *ws,
                 )
         else:
             for i, lt in enumerate(self.layer_types):
@@ -848,6 +958,9 @@ class Rank:
                     s,
                     state_valid,
                     qid,
+                    a_rows,
+                    a_tiles,
+                    a_state,
                     *[w[k] for k in self.names[len(WEIGHT_NAMES) :]],
                 )
         out = self._timed(("final", int(rows.shape[0]), sb + pb), timings, h, rows, self.norm)
@@ -915,7 +1028,7 @@ def worker_main(
         import torch
 
         # 16+ ranks share the host: a few threads each, not one per core each.
-        torch.set_num_threads(int(opts.get("threads", 4)))
+        host_threads(int(opts.get("threads", 4)))
         torch._dynamo.config.cache_size_limit = 1024  # noqa: SLF001
         torch._dynamo.config.accumulated_cache_size_limit = 4096  # noqa: SLF001
         if world > 1:
@@ -938,7 +1051,13 @@ def worker_main(
         if msg[0] == "stop":
             break
         if msg[0] == "stats":
-            st: dict[str, Any] = {"rank": rank, "compile_s": dict(r.compile_s)}
+            st: dict[str, Any] = {
+                "rank": rank,
+                "compile_s": dict(r.compile_s),
+                "nki_joint_passes": r.nki_passes,
+                "nki_tiles": r.nki_tiles,
+                "rope_md5": r.rope_md5,
+            }
             try:
                 from torch.neuron import memory as mem
 

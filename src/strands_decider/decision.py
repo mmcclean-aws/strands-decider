@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import threading
+import time
 import warnings
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -38,7 +39,9 @@ NO_IMAGE_PROCESSOR = (
 
 
 class DecisionBackend(Backend, Protocol):
-    """What the engine needs of a backend beyond the core's `forward`."""
+    """What the engine needs of a backend beyond the core's `forward`. `default_concurrency` and
+    `takes_deadline` are optional at run time: the engine reads them with a default (1 and
+    False), so a backend written before they were added still serves."""
 
     @property
     def takes_images(self) -> bool:
@@ -47,6 +50,21 @@ class DecisionBackend(Backend, Protocol):
 
     def describe(self) -> dict[str, Any]:
         """What the health check reports of it: `backend`, `device` and `dtype` at least."""
+        ...
+
+    @property
+    def default_concurrency(self) -> int:
+        """Requests the engine lets in at once when `max_concurrency` isn't given: 1 for a
+        backend that runs one request at a time; more for one that packs several into a pass.
+        Optional: a backend without it gets 1."""
+        ...
+
+    @property
+    def takes_deadline(self) -> bool:
+        """Whether `forward` takes a `deadline` keyword (time.monotonic()), the latest a request
+        may still wait inside the backend before it raises EngineBusy (the Neuron backend, which
+        queues requests behind its device). The engine passes each request's --queue-timeout.
+        Optional: a backend without it is called without a deadline."""
         ...
 
 
@@ -114,13 +132,22 @@ class DecisionEngine:
         except ValueError as e:
             raise RequestRefused(str(e)) from e
         questions = [list(q.question_ids) for q in rendered.questions.values()]
+        deadline = time.monotonic() + self.queue_timeout
         if not self._slots.acquire(timeout=self.queue_timeout):
             raise EngineBusy(
                 f"the engine is busy: no slot came free in {self.queue_timeout:g} s "
                 f"({self.max_concurrency} request(s) at a time)"
             )
         try:
-            rows = self.backend.forward(list(rendered.state_ids), questions, rendered.images)
+            if getattr(self.backend, "takes_deadline", False):
+                # A backend that queues requests behind its own lock (the Neuron backend's
+                # cross-request packing) waits there until the same deadline, then EngineBusy.
+                forward: Any = self.backend.forward
+                rows = forward(
+                    list(rendered.state_ids), questions, rendered.images, deadline=deadline
+                )
+            else:
+                rows = self.backend.forward(list(rendered.state_ids), questions, rendered.images)
         finally:
             self._slots.release()
         # A backend that applies the readout itself returns probabilities (core: weight=None).
@@ -161,7 +188,7 @@ def load_decision_engine(
     max_batch_tokens: int | None = None,
     max_length: int | None = None,
     model_name: str | None = None,
-    max_concurrency: int = 1,
+    max_concurrency: int | None = None,
     queue_timeout: float = 60.0,
     revision: str | None = None,
     device_map: str | dict[str, int | str] | None = None,
@@ -169,7 +196,9 @@ def load_decision_engine(
     """The model checkpoint `checkpoint`, a directory or a Hub repo, on `device`. Its interface
     files are read and checked before the backend loads the weights. `reuse_state=False` runs each
     question as one full prompt; on CUDA in bfloat16 that is the reference. `device_map` splits the
-    model across CUDA GPUs (`load_backend`)."""
+    model across CUDA GPUs (`load_backend`). `max_concurrency` None: the backend's
+    `default_concurrency` (the Neuron backend's, with cross-request packing on: enough requests
+    in flight to fill its passes), else 1."""
     if device.split(":", 1)[0] not in _DEVICES:
         raise ValueError(f"model checkpoints run on {', '.join(_DEVICES)}, not {device!r}")
     if dtype is not None and dtype not in _DTYPES:
@@ -225,7 +254,7 @@ def load_decision_engine(
         weight,
         model_name=model_name or os.path.basename(checkpoint.rstrip("/")) or checkpoint,
         max_length=max_length,
-        max_concurrency=max_concurrency,
+        max_concurrency=max_concurrency or getattr(backend, "default_concurrency", 1),
         queue_timeout=queue_timeout,
     )
     d = backend.describe()
