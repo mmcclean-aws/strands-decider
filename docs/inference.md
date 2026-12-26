@@ -63,8 +63,13 @@ picked automatically.
 ### AWS Trainium2 (`--device neuron`)
 
 The Neuron backend splits a v2 model checkpoint's text decoder over several
-NeuronCores by tensor parallelism, one worker process per core. It is text
-only (a request with images gets 422), runs bfloat16, always encodes the state
+NeuronCores by tensor parallelism, one worker process per core. The 26B-A4B
+and the 31B also take images: the vision tower's encoder layers split over the
+same cores and its soft tokens replace the state's image placeholders. When the
+tower's heads or MLP columns don't divide the cores (the 26B-A4B's 16 heads and
+4,304 columns at 32 or 64 cores), they split over the greatest common divisor's
+groups of cores instead. Other checkpoints and `STRANDS_NEURON_VISION=0` start
+without it, with a warning: images then get 422. It runs bfloat16, always encodes the state
 once per pass, and serves prompts up to the checkpoint's validated length
 (32,768 tokens for the v2 models). A mixture-of-experts checkpoint (26B-A4B)
 also splits its experts over the cores, and uses all 64 NeuronCores of a
@@ -131,7 +136,11 @@ same bounds.
 
 | Checkpoint | NeuronCores | Typed Decisions request, p50 | One question at 4K / 32K tokens | Conformance |
 | --- | --- | --- | --- | --- |
+| `StrandsAgents/strands-decider-E2B-gemma4-v2-2611` | 8 | 13.1 ms (about 1K tokens, five questions) | 29 ms / 407 ms | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.998, mean \|dp\| 0.003. Typed Decisions against a float32 CPU run (no published predictions): 2,000 decisions, top-1 0.995, mean \|dp\| 0.004, accuracy 0.693 (CPU 0.693). JevBench: 203 of 231 (87.9; published 87.4). |
+| `StrandsAgents/strands-decider-E4B-gemma4-v2-2611` | 8 | 22.1 ms (about 1K tokens, five questions) | 67 ms / 920 ms | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.998, mean \|dp\| 0.002. Typed Decisions against a float32 CPU run (no published predictions): 2,000 decisions, top-1 0.997, mean \|dp\| 0.003, accuracy 0.742 (CPU 0.743). JevBench: 204 of 231 (88.3; published 88.3). |
 | `StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611` | 64 | 33.4 ms (about 1K tokens, five questions) | 114 ms / 1.17 s | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.991, mean \|dp\| 0.009. Typed Decisions against a float32 CPU run of the transformers backend (the checkpoint publishes no predictions): 2,000 decisions, top-1 0.986, mean \|dp\| 0.012, accuracy 0.754 (CPU run 0.757). JevBench: 214 of 231 (92.6; published 92.6). |
+| `StrandsAgents/strands-decider-12B-gemma4-v2-2611` | 16 | 40.6 ms (about 1K tokens, five questions) | 135 ms / 1.6 s | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.992, mean \|dp\| 0.004. Typed Decisions against a float32 CPU run of the transformers backend (the checkpoint publishes no predictions): 2,000 decisions, top-1 0.991, mean \|dp\| 0.007, accuracy 0.740 (CPU run 0.739). JevBench: 212 of 231 (91.8; published 92.2). |
+| `StrandsAgents/strands-decider-31B-gemma4-v2-2611` | 16 | 69.7 ms (about 1K tokens, five questions) | 289 ms / 3.3 s | Golden vectors up to 32K tokens: 1,227 questions, top-1 0.998, mean \|dp\| 0.003. Typed Decisions against the published predictions: 2,000 decisions, top-1 0.994, mean \|dp\| 0.005, accuracy 0.763 (published 0.761). JevBench: 215 of 231 (93.1; published 93.1). |
 
 **Several copies per instance.** For throughput rather than single-request
 latency, run several servers on one instance, each on its own NeuronCores
@@ -143,6 +152,15 @@ picks the vCPUs), each with its own collectives root port on 127.0.0.1, and
 per copy. More, smaller copies usually do more work per instance, even though
 each request takes longer. Let one server compile a layout's shapes before
 starting the others: copies compiling at once share the host's CPUs.
+
+For throughput, run the E2B and the E4B as 16 copies of 4 NeuronCores, which
+serve more requests per instance than 8 copies of 8. Measured on a `trn2.48xlarge` with the 231 JevBench requests, one
+in flight per copy, with Neuron SDK 2.34.0:
+
+| Checkpoint | Copies x NeuronCores | One question: requests per second, p50 / p95 | 30 questions about one state: requests per second, p50 / p95 |
+| --- | --- | --- | --- |
+| E2B | 16 x 4 | 939, 13 / 36 ms | 225, 46 / 208 ms |
+| E4B | 16 x 4 | 577, 18 / 69 ms | 109, 96 / 421 ms |
 
 The 26B-A4B was measured on a `trn2.48xlarge` with the 231 JevBench requests,
 one in flight per copy (the last two rows with Neuron SDK 2.34.0, the others
@@ -166,6 +184,17 @@ later servers reuse them from the compile cache (keep `NKI_ENABLE_TRACE_CACHE` a
 `1`). For many-question traffic, 8 x 8 with routed experts and fine buckets keeps the median
 30-question request near 200 ms; 16 x 4 serves the most requests per instance, at about 320 ms.
 `STRANDS_NEURON_BUCKETS=fine` adds about 11 compiled graphs for this traffic.
+The 12B and the 31B serve more requests per instance as smaller copies than
+their checked layout. Measured on a `trn2.48xlarge` with the 231 JevBench
+requests, one in flight per copy, with Neuron SDK 2.34.0:
+
+| Checkpoint | Copies x NeuronCores | Options | One question: requests per second, p50 / p95 | 30 questions about one state: requests per second, p50 / p95 |
+| --- | --- | --- | --- | --- |
+| 12B | 32 x 2 | `STRANDS_NEURON_BUCKETS=fine`, `STRANDS_NEURON_MLP_KERNEL=1` | 248, 58 / 443 ms | 37, 634 / 2097 ms |
+| 31B | 16 x 4 | `STRANDS_NEURON_MLP_KERNEL=1` | 89, 100 / 584 ms | 13, 846 / 2731 ms |
+
+The 31B runs out of device memory at 4 NeuronCores per copy with
+`STRANDS_NEURON_BUCKETS=fine`, so it keeps the default buckets.
 
 With the routed-experts kernel's static first chunk, three layers per graph,
 the host BLAS cap and LNC=1, on Neuron SDK 2.34.0 (DLAMI torch-neuronx venv,
@@ -211,14 +240,14 @@ CKPT=StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611 CORES=8 COPIES=16 OUT=
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `STRANDS_NEURON_TP` | `16`; `64` for a mixture of experts | NeuronCores (and worker processes) the model is split over. |
+| `STRANDS_NEURON_TP` | `64` for a mixture of experts; else `8` for checkpoints up to 18 GB, else `16` | NeuronCores (and worker processes) the model is split over. |
 | `STRANDS_NEURON_CORES` | first `TP` cores | Which NeuronCores to use, such as `16-31`; sets `NEURON_RT_VISIBLE_CORES`. Lets several servers share an instance. |
 | `STRANDS_NEURON_WARM` | `default` | Shapes compiled at start-up: `default`, `none`, or `state:question tokens:questions,...`, such as `512:640:5`. |
 | `STRANDS_NEURON_EAGER` | `0` | `1` runs op by op without `torch.compile` (slow; for debugging). |
 | `STRANDS_NEURON_CC_OVERLAP` | `0` | `1` passes neuronx-cc's collective/compute overlap option: about 4% faster, but it fails to compile the graphs for states over 4,096 tokens. Use it only when prompts stay below that. Ignored when `NEURON_CC_FLAGS` is set. |
 | `STRANDS_NEURON_JOINT_MAX` | `4096` | Longest state, in tokens, packed jointly. Longer states use separate buckets and the NKI flash-attention kernel. |
 | `STRANDS_NEURON_NKI_STATE` | `1` | NKI Library `attention_cte` for the state block of long prompts. `0` uses plain PyTorch, which runs out of device memory past about 20K tokens. |
-| `STRANDS_NEURON_LAYERS_PER_GRAPH` | `6`; `3` for a mixture of experts on fewer than 16 NeuronCores | Decoder layers per compiled graph for joint buckets. For the 26B-A4B, 3 is faster on one device (30 questions +7.5 % over 6 at LNC=2 TP4) and 6 from 16 NeuronCores: at its default 1 x 64 (LNC=2, routed 768, default buckets, two runs) JevBench one question 29.1-29.2 vs 27.0 requests per second, 30 questions 6.76 vs 6.50, Typed Decisions at 8 clients 36.1-36.2 vs 34.3; at 1 x 32 27.6-27.7 vs 26.4-26.5, 6.36 vs 6.19-6.20, 36.7-36.8 vs 34.9-35.0; at 1 x 16 24.3-24.7 vs 23.6-23.8, 5.66-5.68 vs 5.54-5.55, 32.3-32.5 vs 31.1-31.2. The 16-to-64-core runs had NKI joint attention on from 4,352 tokens, a follow-up change that is not in this branch, so with PyTorch attention here 6 against 3 is unmeasured at those layouts. |
+| `STRANDS_NEURON_LAYERS_PER_GRAPH` | `6`; `3` for a mixture of experts on fewer than 16 NeuronCores; with KV-shared layers, all the others | Decoder layers per compiled graph for joint buckets. For the 26B-A4B, 3 is faster on one device (30 questions +7.5 % over 6 at LNC=2 TP4) and 6 from 16 NeuronCores: at its default 1 x 64 (LNC=2, routed 768, default buckets, two runs) JevBench one question 29.1-29.2 vs 27.0 requests per second, 30 questions 6.76 vs 6.50, Typed Decisions at 8 clients 36.1-36.2 vs 34.3; at 1 x 32 27.6-27.7 vs 26.4-26.5, 6.36 vs 6.19-6.20, 36.7-36.8 vs 34.9-35.0; at 1 x 16 24.3-24.7 vs 23.6-23.8, 5.66-5.68 vs 5.54-5.55, 32.3-32.5 vs 31.1-31.2. The 16-to-64-core runs had NKI joint attention on from 4,352 tokens (#4). |
 | `STRANDS_NEURON_THREADS` | `4` | PyTorch intra-op threads per worker process. Use `1` when several copies share an instance: each worker keeps a vCPU busy while it serves. |
 | `STRANDS_NEURON_PORT` | unused | Ignored, kept so that existing commands still run. The workers' process group meets through a file in a private temporary directory and opens no TCP port. |
 | `STRANDS_NEURON_BUCKETS` | `default` | `fine`: joint-packing buckets in 256-token steps from 2,048 to 8,192 tokens and 1,024-token steps up to 16,384 (default: 256-token steps from 2,048 to 4,096, then coarser; both 128-token steps below 2,048), for less padding on many-question prompts at the cost of more compiled graphs. |
@@ -226,6 +255,13 @@ CKPT=StrandsAgents/strands-decider-26B-A4B-gemma4-v2-2611 CORES=8 COPIES=16 OUT=
 | `STRANDS_NEURON_MLP_KERNEL_MIN` | `2048` | Smallest bucket, in tokens, that uses the MLP kernel when it is on. Shorter buckets keep the PyTorch MLP. |
 | `STRANDS_NEURON_HOST_BLAS_THREADS` | `1` | BLAS threads for the readout's matmul on the host (`[rows, hidden] x [hidden, 255]`). The cap holds only while that matmul runs, so the rest of a process that builds the backend in-process keeps numpy's own pool. It applies to every checkpoint: the readout is the same shape for all of them, and one thread does it in well under a millisecond. `0` leaves numpy's default (one thread per vCPU), which slows several copies on one instance. Needs `threadpoolctl` 3.6 or later (the `neuron` extra); without it the pool is left as is and the server logs a warning once. |
 | `STRANDS_NEURON_MOE_ROUTED` | `0` (off) | For a mixture of experts: packed prompts of at least this many tokens run each local expert on its routed tokens only, with an NKI kernel, instead of every expert on every token. With the routed kernel's static first chunk, `768` is fastest on one trn2 device at LNC=2: the dense path wins only on shorter prompts. |
+| `STRANDS_NEURON_NKI_JOINT` | `1` for the v2 checkpoints (E2B, E4B, 12B, 26B-A4B, 31B), else `0` | The questions' attention (all of a jointly packed pass's) in NKI: the NKI Library's `attention_cte` over the state's keys, then a kernel over each question's own keys, instead of a `[T, T]` score matrix with most of it masked. JevBench 30 questions, one copy: 26B-A4B on one trn2 device about 7 % (LNC=1, 8 cores) to 10 % (LNC=2, 4 cores) more requests per second; 31B +18 % at 16 cores (LNC=2) and +6 % at 8 cores (LNC=1); from 4,352 tokens (their `STRANDS_NEURON_NKI_JOINT_MIN`), E2B +9 % (8 cores, LNC=2) / +22 % (4 cores), E4B +10 % / +20 %, the 12B +12 % at 16 cores and +15 % at 4; one question unchanged. With one query head per core at LNC=2 (a 16-head model at 16 cores, an 8-head one at 8), the kernel splits the query tiles over the two physical cores instead of the heads. That is how it runs at the 26B-A4B's layouts of 16, 32 and 64 cores (its default; 16 query heads, so one per rank) and the 31B's of 32: before the tile split it turned itself off there. Those layouts were measured with it (`STRANDS_NEURON_NKI_JOINT_MIN` row), and so were one device and the 31B at 16 cores. `0` uses PyTorch. On by default only for the checkpoints it was measured on (their `decision_config.json` base model); `1` turns it on for others. |
+| `STRANDS_NEURON_NKI_JOINT_MIN` | `2048` at LNC=1, `3072` at LNC=2; E2B, E4B and the 12B `4352`; the 26B-A4B and the 31B `4352` where a rank has one query head | Smallest pass, in tokens, that uses that kernel. Shorter passes keep PyTorch's attention, which is faster there. A checkpoint whose passes just above the default measured slower with the kernel has its own threshold (`neuron.NKI_JOINT_MIN`, by base model, so a fine-tune of it gets it too), and `neuron.NKI_JOINT_MIN_TILE_SPLIT` gives one only for the layouts where a rank has one query head and the kernel splits its query tiles over the physical cores. The 26B-A4B and the 31B take 4,352 there. Measured with LNC=2, default buckets, routed 768, one copy; JevBench 30 questions at 1 client and Typed Decisions at 8 clients (packed), requests per second, kernel off / from 3,072 / from 4,352: the 26B-A4B at 16 cores 5.00 / 5.26 / 5.54-5.56 and 30.9 / 28.9 / 31.0-31.1; at 32 cores 5.51 / 5.81 / 6.12 and 34.8 / 32.4 / 34.7; at 64 (its default) 5.87 / 6.18 / 6.50 and 34.3 / 32.1 / 34.3; the 31B at 32 cores 3.44-3.45 / 3.54-3.55 / 3.87-3.89 and 20.5-20.6 / 20.6 / 20.4-20.6. So from 3,072 the kernel cost packed Typed Decisions 6-7 % on the 26B-A4B, and from 4,352 Typed is unchanged and 30 questions gain 6-12 %. JevBench one question is within 2 % in every arm. Where the heads divide, the default stays: on one device the 26B-A4B lost with 4,352 (4 cores, LNC=2: Typed 14.7 vs 15.3, one question at 8 clients 18.2 vs 19.3; 8 cores, LNC=1: 16.2 vs 17.5, 20.2 vs 22.2), the 31B on one device and at 16 cores was the same either way. E2B, E4B and the 12B have one or two query heads per core, and from 3,072 tokens the kernel cost packed Typed Decisions 13-27 % at 8 clients (E2B and E4B at 8 and 4 cores, the 12B at 16); from 4,352 it is neutral there. The 31B at 64 cores also has one query head per rank, so it takes 4,352 too; that layout is unmeasured. |
+| `STRANDS_NEURON_MAX_REQUESTS_PER_PASS` | `8` for the v2 checkpoints, else `1` | Cross-request packing: up to this many queued text requests share one device pass, each request's questions seeing only its own state and themselves (answers equal to their own pass's up to bf16 rounding). A pass costs about the same whatever is packed into its bucket, so short requests under concurrency gain most: one trn2 device, 26B-A4B, 8 closed-loop clients, JevBench 1 question +49 % (LNC=1) / +51 % (LNC=2) requests per second and Typed Decisions +43 %; 1-2 clients and 30-question requests unchanged. With packing on, a model checkpoint's `--max-concurrency` defaults to twice this. A queued request waits at most `--queue-timeout` in all (503 after it), also while a request that runs alone holds the device: the packer takes requests from the queue only once it has the device. Requests fail at once when the server shuts down, those in a running pass too. `1` turns it off; on by default only for the checkpoints it was measured on. At 8 clients, same session, against packing off: E2B (8 cores, LNC=2) one question 148 vs 80 requests per second, Typed Decisions 142 vs 77; E4B 85 vs 47 and 69 vs 45; the 12B at 16 cores (2,048-token passes) 40 vs 29 and 33 vs 26. The 31B and the 12B pack into 2,048-token passes (`STRANDS_NEURON_PACK_MAX_TOKENS`): its pass time grows with tokens faster than the 26B-A4B's, and at 4,096 it lost 6-20 % on Typed Decisions at 8 clients on one device. At 2,048, against packing off, same session: 16 cores (LNC=2) Typed Decisions 8 clients 16.6 vs 14.4 requests per second, one question 8 clients 20.1 vs 16.2; one device at LNC=2 (4 cores) 5.71 vs 5.72 and 7.4 vs 6.1; at LNC=1 (8 cores) 5.43 vs 5.49 and 7.49 vs 6.59. |
+| `STRANDS_NEURON_PACK_MAX_TOKENS` | `4096`; the 12B and the 31B `2048` | Most tokens of one packed pass, at most the largest joint bucket (16,384; with packing on the backend refuses a larger value at start-up). Requests longer than this (or past `STRANDS_NEURON_JOINT_MAX`, or with images) run alone. Every rank keeps each graph it has loaded in host memory, and packing's warm-up loads every bucket up to this budget: with 16 copies of 4 cores on one trn2.48xlarge (2 TB), E2B and E4B at `4096` run the host out of memory once 30-question requests add their own buckets (about 27 GB per rank). There, set `2048` for E2B and `1024` for E4B (measured: E2B 1 q 990, 30 q 302, Typed 1,225 requests per second at the plateau, against 962 / 232 / 980 with packing off; E4B 599 / 134 / 606 against 584 / 111 / 565). |
+| `STRANDS_NEURON_PACK_WAIT_MS` | `0` | How long the first queued request waits for others to join its pass. `0` takes what is already queued. |
+| `STRANDS_NEURON_PACK_WARM` | `1` unless `STRANDS_NEURON_WARM=none` | With packing on, compile (or load) every joint bucket up to `STRANDS_NEURON_PACK_MAX_TOKENS` at load: a packed pass lands in buckets its requests alone don't reach. 26B-A4B, 4 cores, fine buckets: it adds about 90 s to a start from a warm compile cache (120 -> 211 s) and about 20 minutes to a cold one (656 -> 1,908 s); without it, the first 224 requests at 8 clients took 76 s instead of 12 s from a warm cache (p95 13 s) and 47 minutes from a cold one, compiling or loading those buckets mid-request. `0` skips it. The 31B at 16 cores (LNC=2, default buckets), from a warm compile cache: about 110 s more per start (324 s against 214 s to `/health` with packing off, measured with other jobs on the node, so both are upper bounds). |
+| `STRANDS_NEURON_VISION` | `1` for the v2 checkpoints, else `0` | `0` leaves out the vision tower: image requests get 422 (NO_VISION). `1` loads it when the checkpoint's `decision_config.json` takes images and its weights have the tower; otherwise the server starts without it and warns why. Heads and MLP columns that don't divide `STRANDS_NEURON_TP` split over gcd(n, TP) groups of cores; clipped linears (`use_clipped_linears`) are clamped as transformers clamps them. With it, each image is padded to 2,520 patches (280 soft tokens) and encoded before the pass: about 60-80 ms per image on 8 NeuronCores (26B-A4B). |
 
 ## Flags worth knowing
 
