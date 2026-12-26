@@ -55,6 +55,53 @@ _DEFAULT_TP = 16
 CC_FLAGS = "--tensorizer-options='--enable-ccop-compute-overlap --cc-pipeline-tiling-factor=2'"
 
 
+# Defaults that are on only for the checkpoints they were measured on, by the base model their
+# decision_config.json names (provenance.base_model): each was A/B'd on these on trn2 and kept
+# where it measured neutral or better with conformance passing (docs/inference.md). Any other
+# checkpoint gets the old behaviour unless its variable turns the feature on.
+MEASURED: dict[str, tuple[str, ...]] = {
+    "nki_joint": ("google/gemma-4-26B-A4B-it", "google/gemma-4-31B-it"),
+}
+
+
+# The smallest pass, in tokens, that takes NKI joint attention by default
+# (STRANDS_NEURON_NKI_JOINT_MIN), for checkpoints where the backend's own default (2,048 at LNC=1,
+# 3,072 at LNC=2) measured worse than PyTorch's attention on the passes just above it, at every
+# layout. Like MEASURED (and PACK_MAX_TOKENS, in the packing PR), by base model. Empty here: the
+# checkpoints that need it come with their ports.
+NKI_JOINT_MIN: dict[str, int] = {}
+
+# The same threshold, but only where a rank's query heads don't split over the physical cores and
+# the kernel splits its query tiles instead (one head per rank at LNC=2: the 26B-A4B at 16, 32 and
+# 64 cores, the 31B at 32); elsewhere the backend's own default stays. At those layouts, from 3,072
+# tokens packed Typed Decisions lost 6-7 % on the 26B-A4B at 8 clients against PyTorch's attention;
+# from 4,352 they are unchanged and JevBench 30 questions gain 6-12 % over 3,072. Where the heads
+# divide, the default measured as well or better (the 26B-A4B on one device at LNC=1, packed Typed
+# 17.5 req/s against 16.2 from 4,352), so it isn't moved there. STRANDS_NEURON_NKI_JOINT_MIN wins
+# over both tables.
+# Keying on the base model (here, in MEASURED and in PACK_MAX_TOKENS) means a fine-tune of one of
+# these checkpoints gets their defaults too.
+NKI_JOINT_MIN_TILE_SPLIT: dict[str, int] = {
+    "google/gemma-4-26B-A4B-it": 4352,
+    "google/gemma-4-31B-it": 4352,
+}
+
+
+def base_model(path: str) -> str | None:
+    """The base model the checkpoint at `path` names in decision_config.json, or None."""
+    from ..core import DecisionConfig
+
+    try:
+        return DecisionConfig.load(path).provenance.base_model
+    except (OSError, ValueError):
+        return None
+
+
+def measured_default(path: str, feature: str) -> bool:
+    """Whether `feature` (a MEASURED key) is on by default for the checkpoint at `path`."""
+    return base_model(path) in MEASURED.get(feature, ())
+
+
 def _bucket(n: int, ladder: Sequence[int]) -> int:
     for b in ladder:
         if n <= b:
@@ -282,6 +329,8 @@ class NeuronBackend:
         self.opts = {
             "compile": compile,
             "max_positions": self.state_buckets[-1] + self.question_buckets[-1],
+            # NKI joint attention: on by default for the checkpoints it was measured on.
+            "nki_joint": measured_default(path, "nki_joint"),
             **(opts or {}),
         }
         self.joint_max = int((opts or {}).get("joint_max", 4096))
@@ -541,6 +590,16 @@ def load_backend(
         opts["joint_max"] = int(v)
     if v := os.environ.get("STRANDS_NEURON_NKI_STATE"):
         opts["nki_state"] = v == "1"
+    if v := os.environ.get("STRANDS_NEURON_NKI_JOINT"):
+        opts["nki_joint"] = v == "1"
+    if v := os.environ.get("STRANDS_NEURON_NKI_JOINT_MIN"):
+        opts["nki_joint_min"] = int(v)
+    else:
+        base = base_model(path)
+        if base in NKI_JOINT_MIN:
+            opts["nki_joint_min"] = NKI_JOINT_MIN[base]
+        if base in NKI_JOINT_MIN_TILE_SPLIT:
+            opts["nki_joint_min_tile_split"] = NKI_JOINT_MIN_TILE_SPLIT[base]
     if v := os.environ.get("STRANDS_NEURON_LAYERS_PER_GRAPH"):
         opts["layers_per_graph"] = int(v)
     if os.environ.get("STRANDS_NEURON_MLP_KERNEL") == "1":
