@@ -11,6 +11,7 @@ typed:  the Typed Decisions test split, one request per case through the decisio
         and 10-bin ECE).
 
 python tools/parity.py golden --device neuron --max-prompt 8192 --out results/golden.json
+python tools/parity.py golden --device neuron --images only --out results/golden_images.json
 python tools/parity.py typed --device neuron --out results/typed.json
 python tools/parity.py typed --device cpu --shard 0/4 --out results/cpu0.json --dump results/cpu0.jsonl
 python tools/parity.py typed --device neuron --reference results/cpu.jsonl --out results/typed.json
@@ -95,7 +96,8 @@ def golden(args: argparse.Namespace) -> dict:
         for number, raw in enumerate(f):
             if raw.strip():
                 line = json.loads(raw)
-                if line["images"]:
+                has = bool(line["images"])
+                if (args.images == "skip" and has) or (args.images == "only" and not has):
                     continue
                 n = len(line["state_ids"]) + max(
                     len(q["question_ids"]) for q in line["questions"].values()
@@ -129,7 +131,9 @@ def golden(args: argparse.Namespace) -> dict:
             )
         t = time.perf_counter()
         rows = backend.forward(
-            line["state_ids"], [line["questions"][q]["question_ids"] for q in names]
+            line["state_ids"],
+            [line["questions"][q]["question_ids"] for q in names],
+            rendered.images,
         )
         times.append(time.perf_counter() - t)
         probs = question_probabilities(
@@ -226,14 +230,33 @@ def typed(args: argparse.Namespace) -> dict:
     ref_scores = [
         sw.score_one({"probabilities": refpred[k]}, g)[:4] for k, g in golds.items() if k in refpred
     ]
-    engine = load_decision_engine(args.checkpoint, device=args.device, dtype=args.dtype)
+    # A measurement waits for the device as long as it takes: with --workers and STRANDS_NEURON_WARM=none
+    # a first-time compile holds the device for minutes, past the server's 60 s --queue-timeout.
+    engine = load_decision_engine(
+        args.checkpoint, device=args.device, dtype=args.dtype, queue_timeout=7200.0
+    )
     accs, briers, confs, kls, lat, toks = [], [], [], [], [], []
     ours, ref, preds = {}, {}, []
-    for i, raw in enumerate(ds.itertuples(index=False)):
+    rows_ = list(ds.itertuples(index=False))
+
+    def ask(raw):
         payload = {"state": json.loads(raw.state), "questions": json.loads(raw.questions)}
         t = time.perf_counter()
         resp = engine.evaluate(Request.model_validate(payload))
-        lat.append(time.perf_counter() - t)
+        return resp, time.perf_counter() - t
+
+    if args.workers > 1:
+        # Requests in flight together (a server's concurrency): the Neuron backend's
+        # cross-request packing shares passes between them.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(args.workers) as pool:
+            answered = list(pool.map(ask, rows_))
+    else:
+        answered = None
+    for i, raw in enumerate(rows_):
+        resp, dt = answered[i] if answered is not None else ask(raw)
+        lat.append(dt)
         toks.append(resp.model_dump()["usage"]["input_tokens"])
         answers = resp.model_dump()["answers"]
         # The scorer reads `probabilities` (vLLM's response); this engine's noul answer is the
@@ -353,6 +376,12 @@ def main() -> None:
     )
     ap.add_argument("--shortest", action="store_true", help="the shortest prompts first")
     ap.add_argument(
+        "--images",
+        choices=("skip", "only", "also"),
+        default="skip",
+        help="golden: lines with images skipped (default), only those, or both",
+    )
+    ap.add_argument(
         "--render-sample", type=int, default=-1, help="lines whose render is checked (-1: all)"
     )
     ap.add_argument("--progress", type=int, default=25)
@@ -363,6 +392,12 @@ def main() -> None:
         "eval/typed-decisions/predictions.jsonl",
     )
     ap.add_argument("--shard", help="typed: k/n, every n-th case from the k-th")
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="typed: requests in flight at once (threads; the engine's --max-concurrency caps them)",
+    )
     ap.add_argument("--dump", help="per-question probabilities, jsonl")
     args = ap.parse_args()
     out = golden(args) if args.mode == "golden" else typed(args)
