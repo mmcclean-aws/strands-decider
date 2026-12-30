@@ -41,6 +41,7 @@ class _Rank:
         if rank in self.fail_start:
             raise RuntimeError(f"no NeuronCore for rank {rank}")
         self.rank, self.compile_s, self.rope_md5 = rank, {}, ""
+        self.nki_passes = self.nki_tiles = 0
 
     def forward(self, batch):
         kind = int(batch["ids"][0])
@@ -210,6 +211,7 @@ class _GlooRank:
 
     def __init__(self, path, world, rank, opts):
         self.world, self.rank, self.compile_s, self.rope_md5 = world, rank, {}, ""
+        self.nki_passes = self.nki_tiles = 0
         if opts.get("ignore_sigterm"):
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
@@ -339,6 +341,25 @@ def test_close_ends_a_call_in_another_thread(start, monkeypatch) -> None:
     assert not [p.pid for p in b._procs if p.is_alive()]
     t.join(20)
     assert raised == ["the Neuron backend is closed"]
+
+
+@pytest.mark.parametrize("ignore_sigterm", [False, True])
+def test_close_reaps_a_stuck_rank_before_it_returns(start, monkeypatch, ignore_sigterm) -> None:
+    """close() while ranks 1 to 3 are stuck in a pass (rank 0 has failed it and left): they don't
+    read the stop message, so close() terminates them (or kills them, when they ignore SIGTERM)
+    and joins each one, so that when it returns no rank process is left holding a NeuronCore and
+    the next backend on those cores can start."""
+    monkeypatch.setattr(neuron, "STOP_S", 1.0)
+    monkeypatch.setattr(neuron, "KILL_S", 5.0)
+    b = start(processes=True, ignore_sigterm=ignore_sigterm)
+    _good(b, [10, 11])
+    # Every rank fails before its first collective, rank r after 100 x r seconds: 1 to 3 sleep.
+    b._send(("forward", b._req + 1, b._pack([FAIL, ALL, 0, 100], [[9]])))
+    time.sleep(1)
+    t = time.monotonic()
+    b.close()
+    assert time.monotonic() - t < 1.0 + 2 * 5.0 + 1.0
+    assert [p.exitcode is not None for p in b._procs] == [True] * TP, [p.exitcode for p in b._procs]
 
 
 @pytest.fixture
