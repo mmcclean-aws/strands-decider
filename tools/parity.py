@@ -226,14 +226,33 @@ def typed(args: argparse.Namespace) -> dict:
     ref_scores = [
         sw.score_one({"probabilities": refpred[k]}, g)[:4] for k, g in golds.items() if k in refpred
     ]
-    engine = load_decision_engine(args.checkpoint, device=args.device, dtype=args.dtype)
+    # A measurement waits for the device as long as it takes: with --workers and STRANDS_NEURON_WARM=none
+    # a first-time compile holds the device for minutes, past the server's 60 s --queue-timeout.
+    engine = load_decision_engine(
+        args.checkpoint, device=args.device, dtype=args.dtype, queue_timeout=7200.0
+    )
     accs, briers, confs, kls, lat, toks = [], [], [], [], [], []
     ours, ref, preds = {}, {}, []
-    for i, raw in enumerate(ds.itertuples(index=False)):
+    rows_ = list(ds.itertuples(index=False))
+
+    def ask(raw):
         payload = {"state": json.loads(raw.state), "questions": json.loads(raw.questions)}
         t = time.perf_counter()
         resp = engine.evaluate(Request.model_validate(payload))
-        lat.append(time.perf_counter() - t)
+        return resp, time.perf_counter() - t
+
+    if args.workers > 1:
+        # Requests in flight together (a server's concurrency): the Neuron backend's
+        # cross-request packing shares passes between them.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(args.workers) as pool:
+            answered = list(pool.map(ask, rows_))
+    else:
+        answered = None
+    for i, raw in enumerate(rows_):
+        resp, dt = answered[i] if answered is not None else ask(raw)
+        lat.append(dt)
         toks.append(resp.model_dump()["usage"]["input_tokens"])
         answers = resp.model_dump()["answers"]
         # The scorer reads `probabilities` (vLLM's response); this engine's noul answer is the
@@ -363,6 +382,12 @@ def main() -> None:
         "eval/typed-decisions/predictions.jsonl",
     )
     ap.add_argument("--shard", help="typed: k/n, every n-th case from the k-th")
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="typed: requests in flight at once (threads; the engine's --max-concurrency caps them)",
+    )
     ap.add_argument("--dump", help="per-question probabilities, jsonl")
     args = ap.parse_args()
     out = golden(args) if args.mode == "golden" else typed(args)
